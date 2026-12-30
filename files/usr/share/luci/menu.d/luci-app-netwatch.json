@@ -1,0 +1,13 @@
+{
+	"admin/services/netwatch": {
+		"title": "断网自动重启",
+		"order": 61,
+		"action": {
+			"type": "view",
+			"path": "netwatch/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-netwatch" ]
+		}
+	}
+}

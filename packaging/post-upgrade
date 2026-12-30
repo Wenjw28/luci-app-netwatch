@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+[ -n "${IPKG_INSTROOT}" ] && exit 0
+
+chmod 0755 /etc/init.d/netwatch /usr/libexec/netwatch/ctl 2>/dev/null
+rm -f /tmp/luci-indexcache.* 2>/dev/null
+rm -rf /tmp/luci-modulecache/ 2>/dev/null
+
+/etc/init.d/netwatch enable >/dev/null 2>&1 || true
+/etc/init.d/netwatch restart >/dev/null 2>&1 || true
+/etc/init.d/rpcd restart >/dev/null 2>&1 || true
+/etc/init.d/uhttpd restart >/dev/null 2>&1 || true
+exit 0

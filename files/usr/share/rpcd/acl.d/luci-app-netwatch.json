@@ -1,0 +1,23 @@
+{
+	"luci-app-netwatch": {
+		"description": "Grant access to network watchdog configuration and status",
+		"read": {
+			"uci": [ "netwatch" ],
+			"ubus": {
+				"file": [ "read" ]
+			},
+			"file": {
+				"/tmp/netwatch/status.json": [ "read" ]
+			}
+		},
+		"write": {
+			"uci": [ "netwatch" ],
+			"ubus": {
+				"file": [ "exec" ]
+			},
+			"file": {
+				"/usr/libexec/netwatch/ctl restart": [ "exec" ]
+			}
+		}
+	}
+}

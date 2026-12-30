@@ -1,0 +1,242 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Netwatch control and daemon.
+# Usage: ctl {daemon|check|restart|status}
+
+STATE_DIR=/tmp/netwatch
+STATUS="$STATE_DIR/status.json"
+
+log() {
+	logger -t netwatch "$*"
+}
+
+cfg() {
+	uci -q get "netwatch.settings.$1" 2>/dev/null
+}
+
+num_or() {
+	case "$1" in
+		''|*[!0-9]*) echo "$2" ;;
+		*) echo "$1" ;;
+	esac
+}
+
+set_status() {
+	# state online offline_for enabled last_restart restarts last_action
+	local state="$1" online="$2" offline_for="$3" enabled="$4"
+	local last_restart="$5" restarts="$6" last_action="$7"
+	local now
+	now=$(date +%s)
+	mkdir -p "$STATE_DIR" 2>/dev/null
+	printf '{"time":%s,"state":"%s","enabled":%s,"online":%s,"offline_for":%s,"last_check":%s,"last_restart":%s,"restarts":%s,"last_action":"%s"}\n' \
+		"$now" "$state" "$enabled" "$online" "$offline_for" "$now" \
+		"$last_restart" "$restarts" "$last_action" \
+		> "$STATUS.tmp" 2>/dev/null && mv -f "$STATUS.tmp" "$STATUS" 2>/dev/null
+	chmod 644 "$STATUS" 2>/dev/null
+}
+
+check_online() {
+	local targets="$1" url="$2" t
+
+	for t in $targets; do
+		ping -c 1 -W 2 "$t" >/dev/null 2>&1 && return 0
+	done
+
+	if [ -n "$url" ]; then
+		if command -v curl >/dev/null 2>&1; then
+			curl -fsS --max-time 6 -o /dev/null "$url" >/dev/null 2>&1 && return 0
+		elif command -v wget >/dev/null 2>&1; then
+			wget -q -T 6 -O /dev/null "$url" >/dev/null 2>&1 && return 0
+		fi
+	fi
+
+	return 1
+}
+
+pon_devices() {
+	local s dev found=""
+
+	for s in $(uci -q show pon 2>/dev/null | sed -n 's/^pon\.\([^.]*\)=xpon$/\1/p'); do
+		dev=$(uci -q get "pon.$s.device" 2>/dev/null)
+		if [ -n "$dev" ]; then
+			echo "$dev"
+			found=1
+		fi
+	done
+
+	[ -n "$found" ] || echo pon0
+}
+
+pon_restart() {
+	local devs d
+
+	devs=$(pon_devices)
+	log "restarting PON line(s): $devs"
+
+	/etc/init.d/airoha-pond stop >/dev/null 2>&1
+	for d in $devs; do
+		ip link set dev "$d" down >/dev/null 2>&1
+	done
+	sleep 1
+	/etc/init.d/pon restart >/dev/null 2>&1
+	/etc/init.d/airoha-pond start >/dev/null 2>&1
+	sleep 1
+	for d in $devs; do
+		ip link set dev "$d" up >/dev/null 2>&1
+	done
+}
+
+wan_restart() {
+	local iface="$1"
+
+	log "restarting WAN interface: $iface"
+
+	if ubus call "network.interface.$iface" down >/dev/null 2>&1; then
+		sleep 2
+		ubus call "network.interface.$iface" up >/dev/null 2>&1 ||
+			/sbin/ifup "$iface" >/dev/null 2>&1
+	else
+		/sbin/ifdown "$iface" >/dev/null 2>&1
+		sleep 2
+		/sbin/ifup "$iface" >/dev/null 2>&1
+	fi
+}
+
+do_restart() {
+	local rw rp iface pon_wait action
+
+	rw=$(cfg restart_wan)
+	[ "$rw" = "1" ] || rw=0
+	rp=$(cfg restart_pon)
+	[ "$rp" = "1" ] || rp=0
+	iface=$(cfg wan_iface)
+	[ -n "$iface" ] || iface=wan
+	pon_wait=$(num_or "$(cfg pon_wait)" 20)
+
+	action=""
+	if [ "$rp" = "1" ]; then
+		pon_restart
+		action="pon"
+		[ "$pon_wait" -gt 0 ] && sleep "$pon_wait"
+	fi
+	if [ "$rw" = "1" ]; then
+		wan_restart "$iface"
+		action="${action:+$action+}wan"
+	fi
+	[ -n "$action" ] || action="none"
+	log "restart actions complete: $action"
+	echo "$action"
+}
+
+run_daemon() {
+	local start_ts now enabled fail_timeout check_interval boot_delay cooldown
+	local targets url offline_since offline_for cooldown_until
+	local last_restart restarts last_action action
+
+	trap 'log "daemon stopping"; exit 0' TERM INT
+	mkdir -p "$STATE_DIR" 2>/dev/null
+
+	start_ts=$(date +%s)
+	offline_since=""
+	cooldown_until=0
+	last_restart=0
+	restarts=0
+	last_action=""
+	log "daemon started"
+
+	while true; do
+		now=$(date +%s)
+		enabled=$(cfg enabled)
+		if [ "$enabled" != "1" ]; then
+			offline_since=""
+			set_status disabled false 0 false "$last_restart" "$restarts" "$last_action"
+			sleep 10
+			continue
+		fi
+
+		fail_timeout=$(num_or "$(cfg fail_timeout)" 120)
+		check_interval=$(num_or "$(cfg check_interval)" 15)
+		boot_delay=$(num_or "$(cfg boot_delay)" 90)
+		cooldown=$(num_or "$(cfg cooldown)" 300)
+		targets=$(cfg ping_targets)
+		url=$(cfg check_url)
+
+		[ "$fail_timeout" -lt 10 ] && fail_timeout=10
+		[ "$check_interval" -lt 5 ] && check_interval=5
+		[ "$cooldown" -lt 30 ] && cooldown=30
+
+		if [ "$now" -lt $((start_ts + boot_delay)) ]; then
+			set_status boot_wait false 0 true "$last_restart" "$restarts" "$last_action"
+			sleep 5
+			continue
+		fi
+
+		if check_online "$targets" "$url"; then
+			if [ -n "$offline_since" ]; then
+				log "internet restored after $((now - offline_since))s"
+			fi
+			offline_since=""
+			set_status online true 0 true "$last_restart" "$restarts" "$last_action"
+		else
+			if [ -z "$offline_since" ]; then
+				offline_since=$now
+				log "connectivity check failed; starting offline timer"
+			fi
+			offline_for=$((now - offline_since))
+
+			if [ "$now" -lt "$cooldown_until" ]; then
+				set_status cooldown false "$offline_for" true "$last_restart" "$restarts" "$last_action"
+			elif [ "$offline_for" -ge "$fail_timeout" ]; then
+				log "internet offline for ${offline_for}s (threshold ${fail_timeout}s); restarting"
+				set_status restarting false "$offline_for" true "$last_restart" "$restarts" "$last_action"
+				action=$(do_restart)
+				last_restart=$(date +%s)
+				restarts=$((restarts + 1))
+				last_action="$action"
+				cooldown_until=$((last_restart + cooldown))
+				offline_since=""
+				set_status restarted false 0 true "$last_restart" "$restarts" "$last_action"
+			else
+				set_status offline false "$offline_for" true "$last_restart" "$restarts" "$last_action"
+			fi
+		fi
+
+		sleep "$check_interval"
+	done
+}
+
+check_cmd() {
+	local targets url
+
+	targets=$(cfg ping_targets)
+	url=$(cfg check_url)
+	if check_online "$targets" "$url"; then
+		echo online
+		return 0
+	fi
+	echo offline
+	return 1
+}
+
+case "$1" in
+	daemon)
+		run_daemon
+		;;
+	check)
+		check_cmd
+		;;
+	restart)
+		do_restart
+		;;
+	status)
+		if [ -f "$STATUS" ]; then
+			cat "$STATUS"
+		else
+			echo '{}'
+		fi
+		;;
+	*)
+		echo "Usage: $0 {daemon|check|restart|status}" >&2
+		exit 1
+		;;
+esac

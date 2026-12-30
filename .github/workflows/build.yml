@@ -1,0 +1,86 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: meta
+        run: echo "version=$(cat VERSION)" >> "$GITHUB_OUTPUT"
+
+      - name: Validate sources
+        run: |
+          set -e
+          bash -n scripts/build.sh
+          for f in files/etc/init.d/netwatch files/usr/libexec/netwatch/ctl \
+                   packaging/post-install packaging/post-upgrade \
+                   packaging/pre-deinstall packaging/post-deinstall; do
+            sh -n "$f"
+          done
+          python3 -m json.tool files/usr/share/luci/menu.d/luci-app-netwatch.json >/dev/null
+          python3 -m json.tool files/usr/share/rpcd/acl.d/luci-app-netwatch.json >/dev/null
+          node --check files/www/luci-static/resources/view/netwatch/overview.js
+
+      - name: Build packages
+        run: |
+          sudo bash scripts/build.sh
+          ls -lh dist/
+          cat dist/sha256sums.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: luci-app-netwatch-packages
+          path: |
+            dist/*.apk
+            dist/*.ipk
+            dist/sha256sums.txt
+          if-no-files-found: error
+
+      - name: Publish to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: "${{ github.ref_type == 'tag' && github.ref_name || 'latest' }}"
+          name: "${{ github.ref_type == 'tag' && github.ref_name || 'latest（滚动构建）' }}"
+          prerelease: ${{ github.ref_type != 'tag' }}
+          overwrite_files: true
+          generate_release_notes: false
+          files: |
+            dist/*.apk
+            dist/*.ipk
+            dist/sha256sums.txt
+          body: |
+            **luci-app-netwatch 自动构建**
+
+            - 版本：`${{ steps.meta.outputs.version }}`
+            - 提交：`${{ github.sha }}`
+            - 运行：#${{ github.run_number }}
+
+            ### 安装
+
+            **apk 系统**（OpenWrt 25.12+ / ImmortalWrt snapshot / OpenONU / PonWrt）：
+
+            ```sh
+            apk add --allow-untrusted ./luci-app-netwatch-*.apk
+            ```
+
+            **opkg 系统**（OpenWrt 24.10 及更早 / ImmortalWrt 24.10）：
+
+            ```sh
+            opkg install ./luci-app-netwatch_*.ipk
+            ```
+
+            安装后刷新 LuCI：**服务 → 断网自动重启**。
